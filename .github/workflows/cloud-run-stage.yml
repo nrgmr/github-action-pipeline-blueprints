@@ -1,0 +1,175 @@
+name: Cloud Run stage
+
+# One deploy of one digest to one environment: promote, migrate, candidate, smoke, traffic, verify (rolls back by itself).
+# Called by cloud-run-release.yml only. $/ references resolve to this repository at the same commit.
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        type: string
+        required: true
+      sha:
+        type: string
+        required: true
+      digest:
+        type: string
+        required: true
+      service:
+        type: string
+        required: true
+      project:
+        type: string
+        required: true
+      region:
+        type: string
+        required: true
+      source-image:
+        type: string
+        required: true
+      target-image:
+        type: string
+        required: true
+      workload-identity-provider:
+        type: string
+        required: true
+      service-account:
+        type: string
+        required: true
+      migration-job:
+        type: string
+        default: ""
+      smoke-path:
+        type: string
+        default: /health
+      candidate-tag:
+        type: string
+        default: ""
+      move-traffic:
+        type: boolean
+        default: true
+      verify-minutes:
+        description: Watch the revision this long after it takes the traffic and roll back on failure. 0 skips it.
+        type: number
+        default: 0
+    outputs:
+      revision:
+        value: ${{ jobs.deploy.outputs.revision }}
+      previous-revision:
+        value: ${{ jobs.deploy.outputs.previous-revision }}
+      digest:
+        value: ${{ jobs.deploy.outputs.digest }}
+      url:
+        value: ${{ jobs.deploy.outputs.url }}
+      rolled-back:
+        value: ${{ jobs.deploy.outputs.rolled-back }}
+
+permissions: {}
+
+jobs:
+  deploy:
+    name: Deploy to ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: stage-${{ inputs.service }}
+      cancel-in-progress: false
+    outputs:
+      revision: ${{ steps.candidate.outputs.revision }}
+      previous-revision: ${{ steps.candidate.outputs.previous-revision }}
+      digest: ${{ steps.image.outputs.digest }}
+      url: ${{ steps.candidate.outputs.url }}
+      rolled-back: ${{ steps.verify.outputs.rolled-back }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: $/.github/actions/ci/auth/wif-gcp # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+        with:
+          workload-identity-provider: ${{ inputs.workload-identity-provider }}
+          service-account: ${{ inputs.service-account }}
+
+      - id: image
+        uses: $/.github/actions/cd/promote/image-digest # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+        with:
+          source: ${{ inputs.source-image }}
+          target: ${{ inputs.target-image }}
+          digest: ${{ inputs.digest }}
+          tag: ${{ inputs.sha }}
+
+      - if: inputs.migration-job != ''
+        uses: $/.github/actions/cd/migrate/cloud-sql # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+        with:
+          job: ${{ inputs.migration-job }}
+          project: ${{ inputs.project }}
+          region: ${{ inputs.region }}
+          image: ${{ inputs.target-image }}@${{ steps.image.outputs.digest }}
+
+      - id: candidate
+        uses: $/.github/actions/cd/deploy/cloud-run # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+        with:
+          service: ${{ inputs.service }}
+          project: ${{ inputs.project }}
+          region: ${{ inputs.region }}
+          image: ${{ inputs.target-image }}@${{ steps.image.outputs.digest }}
+          sha: ${{ inputs.sha }}
+          tag: ${{ inputs.candidate-tag }}
+
+      # IAP with the Google-managed OAuth client accepts a service account access token with the openid and
+      # userinfo.email scopes, not an ID token. No credentials file, so gcloud keeps the session from above.
+      - id: smoke-token
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ inputs.workload-identity-provider }}
+          service_account: ${{ inputs.service-account }}
+          token_format: access_token
+          access_token_scopes: openid,https://www.googleapis.com/auth/userinfo.email
+          access_token_lifetime: 300s
+          create_credentials_file: false
+          export_environment_variables: false
+
+      - uses: $/.github/actions/cd/smoke/http # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+        with:
+          url: ${{ steps.candidate.outputs.url }}
+          path: ${{ inputs.smoke-path }}
+          token: ${{ steps.smoke-token.outputs.access_token }}
+
+      - if: inputs.move-traffic
+        uses: $/.github/actions/cd/promote/cloud-run # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+        with:
+          service: ${{ inputs.service }}
+          project: ${{ inputs.project }}
+          region: ${{ inputs.region }}
+          revision: ${{ steps.candidate.outputs.revision }}
+          remove-tag: ${{ steps.candidate.outputs.tag }}
+
+      # Self-recovery: the revision is watched while it serves; on failure the traffic goes back by itself.
+      - id: verify-token
+        if: inputs.move-traffic && inputs.verify-minutes > 0
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ inputs.workload-identity-provider }}
+          service_account: ${{ inputs.service-account }}
+          token_format: access_token
+          access_token_scopes: openid,https://www.googleapis.com/auth/userinfo.email
+          access_token_lifetime: 3600s
+          create_credentials_file: false
+          export_environment_variables: false
+
+      - id: verify
+        if: inputs.move-traffic && inputs.verify-minutes > 0
+        uses: $/.github/actions/cd/verify/cloud-run # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+        with:
+          service: ${{ inputs.service }}
+          project: ${{ inputs.project }}
+          region: ${{ inputs.region }}
+          revision: ${{ steps.candidate.outputs.revision }}
+          previous-revision: ${{ steps.candidate.outputs.previous-revision }}
+          path: ${{ inputs.smoke-path }}
+          token: ${{ steps.verify-token.outputs.access_token }}
+          minutes: ${{ inputs.verify-minutes }}

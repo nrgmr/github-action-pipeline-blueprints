@@ -1,0 +1,37 @@
+name: Move tickets
+description: Moves the tickets closed by pull requests on the board, and optionally comments on them.
+
+inputs:
+  token:
+    required: true
+  board-token:
+    description: GitHub App token. Empty comments in this repository only and skips the board.
+    default: ""
+  board-project:
+    default: ""
+  board-field:
+    default: Status
+  status:
+    required: true
+  comment:
+    description: Comment on each ticket. Empty comments nothing.
+    default: ""
+  prs:
+    description: Pull request numbers separated by spaces. Empty uses the pull requests of the current commit.
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        BOARD_TOKEN: ${{ inputs.board-token }}
+        BOARD_PROJECT: ${{ inputs.board-project }}
+        BOARD_FIELD: ${{ inputs.board-field }}
+        STATUS: ${{ inputs.status }}
+        COMMENT: ${{ inputs.comment }}
+        PRS: ${{ inputs.prs }}
+        REPO: ${{ github.repository }}
+        SHA: ${{ github.sha }}
+      run: bash "$GITHUB_ACTION_PATH/ticket-update.sh"

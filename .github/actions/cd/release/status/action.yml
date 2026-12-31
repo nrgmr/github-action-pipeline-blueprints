@@ -1,0 +1,30 @@
+name: Release status
+description: Sets a release/* commit status that links to this run.
+
+inputs:
+  token:
+    required: true
+  sha:
+    required: true
+  context:
+    required: true
+  state:
+    required: true
+  description:
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        REPO: ${{ github.repository }}
+        SHA: ${{ inputs.sha }}
+        CONTEXT: ${{ inputs.context }}
+        STATE: ${{ inputs.state }}
+        DESCRIPTION: ${{ inputs.description }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: |
+        gh api --method POST "repos/$REPO/statuses/$SHA" -f state="$STATE" -f context="$CONTEXT" \
+          -f description="${DESCRIPTION:0:140}" -f target_url="$RUN_URL" >/dev/null

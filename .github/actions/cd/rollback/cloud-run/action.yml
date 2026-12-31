@@ -1,0 +1,26 @@
+name: Roll back Cloud Run
+description: Moves prod traffic back one deploy, only from the latest release, and puts prod on hold.
+
+inputs:
+  token:
+    required: true
+  service:
+    required: true
+  project:
+    required: true
+  region:
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        REPO: ${{ github.repository }}
+        ACTOR: ${{ github.triggering_actor }}
+        SERVICE: ${{ inputs.service }}
+        PROJECT: ${{ inputs.project }}
+        REGION: ${{ inputs.region }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: bash "$GITHUB_ACTION_PATH/rollback.sh"

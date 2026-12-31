@@ -1,0 +1,50 @@
+name: Docker to Artifact Registry
+description: Builds and pushes an image once and returns its digest.
+
+inputs:
+  image:
+    description: Repository without tag, e.g. us-docker.pkg.dev/<project>/<repo>/<name>
+    required: true
+  tag:
+    required: true
+  dockerfile:
+    default: Dockerfile
+  context:
+    default: .
+  base-registry:
+    description: Registry of the base image that needs a login (e.g. dhi.io). Empty skips the login.
+    default: ""
+  base-registry-username:
+    default: ""
+  base-registry-password:
+    default: ""
+
+outputs:
+  digest:
+    value: ${{ steps.push.outputs.digest }}
+
+runs:
+  using: composite
+  steps:
+    - if: inputs.base-registry != ''
+      shell: bash
+      env:
+        REGISTRY: ${{ inputs.base-registry }}
+        USERNAME: ${{ inputs.base-registry-username }}
+        PASSWORD: ${{ inputs.base-registry-password }}
+      run: printf '%s' "$PASSWORD" | docker login "$REGISTRY" --username "$USERNAME" --password-stdin
+    - id: push
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        TAG: ${{ inputs.tag }}
+        DOCKERFILE: ${{ inputs.dockerfile }}
+        CONTEXT: ${{ inputs.context }}
+      run: |
+        set -euo pipefail
+        gcloud auth configure-docker "${IMAGE%%/*}" --quiet
+        docker build -f "$DOCKERFILE" -t "$IMAGE:$TAG" "$CONTEXT"
+        docker push "$IMAGE:$TAG"
+        digest=$(gcloud artifacts docker images describe "$IMAGE:$TAG" --format='value(image_summary.digest)')
+        echo "digest=$digest" >> "$GITHUB_OUTPUT"
+        echo "Built $IMAGE@$digest" >> "$GITHUB_STEP_SUMMARY"

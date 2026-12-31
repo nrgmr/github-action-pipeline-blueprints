@@ -1,0 +1,44 @@
+name: Publish release
+description: Tags the commit and publishes a GitHub Release with the deploy record that rollback reads.
+
+inputs:
+  token:
+    required: true
+  sha:
+    required: true
+  version:
+    required: true
+  previous:
+    default: ""
+  prs:
+    default: ""
+  digest:
+    required: true
+  approver:
+    required: true
+  revision:
+    required: true
+  previous-revision:
+    default: ""
+  existing:
+    description: true when the commit already has this version; updates the release instead of tagging
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        REPO: ${{ github.repository }}
+        SHA: ${{ inputs.sha }}
+        VERSION: ${{ inputs.version }}
+        PREVIOUS: ${{ inputs.previous }}
+        PRS: ${{ inputs.prs }}
+        DIGEST: ${{ inputs.digest }}
+        APPROVER: ${{ inputs.approver }}
+        REVISION: ${{ inputs.revision }}
+        PREVIOUS_REVISION: ${{ inputs.previous-revision }}
+        EXISTING: ${{ inputs.existing }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: bash "$GITHUB_ACTION_PATH/publish.sh"

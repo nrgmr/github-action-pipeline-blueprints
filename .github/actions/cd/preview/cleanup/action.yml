@@ -1,0 +1,29 @@
+name: Remove preview
+description: Removes the traffic tag of a pull request revision.
+
+inputs:
+  service:
+    required: true
+  project:
+    required: true
+  region:
+    required: true
+  tag:
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        SERVICE: ${{ inputs.service }}
+        PROJECT: ${{ inputs.project }}
+        REGION: ${{ inputs.region }}
+        TAG: ${{ inputs.tag }}
+      run: |
+        set -euo pipefail
+        tags=$(gcloud run services describe "$SERVICE" --project="$PROJECT" --region="$REGION" --format=json \
+          | jq -r '[.status.traffic[] | .tag // empty] | join(" ")')
+        if [[ " $tags " == *" $TAG "* ]]; then
+          gcloud run services update-traffic "$SERVICE" --project="$PROJECT" --region="$REGION" --remove-tags="$TAG" --quiet
+        fi

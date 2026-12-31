@@ -1,0 +1,10 @@
+# actionlint (v1.7.12) does not know GitHub's `$/` self repository reference yet:
+# https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax (search "$/")
+# `$/` resolves to this repository at the commit the caller pinned, which is what the Cloud Run
+# release workflows need. Ignore only those two messages, only in those files. Remove this when
+# actionlint supports `$/`.
+paths:
+  .github/workflows/cloud-run-*.yml:
+    ignore:
+      - 'specifying action "\$/[^"]+" in invalid format because ref is missing'
+      - 'reusable workflow call "\$/[^"]+" at "uses" is not following the format'

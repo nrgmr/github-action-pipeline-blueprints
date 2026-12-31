@@ -1,0 +1,27 @@
+name: Report preview
+description: Writes the preview result as a commit status and as one comment on the pull request.
+
+inputs:
+  token:
+    required: true
+  result:
+    required: true
+  url:
+    default: ""
+  digest:
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        REPO: ${{ github.repository }}
+        PR: ${{ github.event.pull_request.number }}
+        SHA: ${{ github.event.pull_request.head.sha }}
+        RESULT: ${{ inputs.result }}
+        URL: ${{ inputs.url }}
+        DIGEST: ${{ inputs.digest }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: bash "$GITHUB_ACTION_PATH/report.sh"
