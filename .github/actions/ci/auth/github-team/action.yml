@@ -1,0 +1,30 @@
+name: GitHub team
+description: Fails unless the person who started the run is one of the users or an active member of one of the teams.
+
+inputs:
+  teams:
+    description: Team slugs separated by spaces
+    default: ""
+  users:
+    description: GitHub logins separated by spaces, allowed without a team (no token needed)
+    default: ""
+  org-read-token:
+    description: Token that reads team membership (read:org). Only needed for teams.
+    default: ""
+
+outputs:
+  team:
+    value: ${{ steps.check.outputs.team }}
+
+runs:
+  using: composite
+  steps:
+    - id: check
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.org-read-token }}
+        TEAMS: ${{ inputs.teams }}
+        USERS: ${{ inputs.users }}
+        ORG: ${{ github.repository_owner }}
+        ACTOR: ${{ github.triggering_actor }}
+      run: bash "$GITHUB_ACTION_PATH/check.sh"

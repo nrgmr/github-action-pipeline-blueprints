@@ -1,0 +1,27 @@
+name: Migrate Cloud SQL
+description: Runs the migration Cloud Run job with the image being deployed.
+
+inputs:
+  job:
+    required: true
+  project:
+    required: true
+  region:
+    required: true
+  image:
+    description: Image with digest
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        JOB: ${{ inputs.job }}
+        PROJECT: ${{ inputs.project }}
+        REGION: ${{ inputs.region }}
+        IMAGE: ${{ inputs.image }}
+      run: |
+        set -euo pipefail
+        gcloud run jobs update "$JOB" --project="$PROJECT" --region="$REGION" --image="$IMAGE" --quiet
+        gcloud run jobs execute "$JOB" --project="$PROJECT" --region="$REGION" --wait --quiet

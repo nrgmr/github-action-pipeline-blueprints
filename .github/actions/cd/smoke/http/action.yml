@@ -1,0 +1,27 @@
+name: Smoke HTTP
+description: Calls a URL with a bearer token and fails unless it answers 2xx.
+
+inputs:
+  url:
+    required: true
+  path:
+    default: /health
+  token:
+    description: >-
+      Bearer token for the call. Behind IAP with the Google-managed OAuth client this is a service account
+      access token with the openid and userinfo.email scopes (an ID token is not accepted there).
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        URL: ${{ inputs.url }}
+        SMOKE_PATH: ${{ inputs.path }}
+        TOKEN: ${{ inputs.token }}
+      run: |
+        set -euo pipefail
+        curl --fail --silent --show-error --retry 5 --retry-all-errors --retry-delay 5 --max-time 20 \
+          -H "Authorization: Bearer $TOKEN" "$URL$SMOKE_PATH"
+        echo "Smoke passed: $URL$SMOKE_PATH" >> "$GITHUB_STEP_SUMMARY"

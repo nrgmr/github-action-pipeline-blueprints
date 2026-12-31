@@ -1,0 +1,17 @@
+name: Ticket linked
+description: Fails unless the pull request closes a ticket.
+
+inputs:
+  token:
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        REPO: ${{ github.repository }}
+        PR: ${{ github.event.pull_request.number }}
+        BODY: ${{ github.event.pull_request.body }}
+      run: bash "$GITHUB_ACTION_PATH/check.sh"

@@ -1,0 +1,39 @@
+name: Promotion gate
+description: Decides whether a commit goes to prod now, waits for approval, or is refused.
+
+inputs:
+  token:
+    required: true
+  mode:
+    description: auto or approval
+    required: true
+  sha:
+    description: Commit asked for. Empty takes the newest commit that passed staging.
+    default: ""
+  approver:
+    description: Who asked (a promote run). Empty for a push.
+    default: ""
+
+outputs:
+  go:
+    value: ${{ steps.gate.outputs.go }}
+  sha:
+    value: ${{ steps.gate.outputs.sha }}
+  digest:
+    value: ${{ steps.gate.outputs.digest }}
+  approver:
+    value: ${{ steps.gate.outputs.approver }}
+
+runs:
+  using: composite
+  steps:
+    - id: gate
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        REPO: ${{ github.repository }}
+        MODE: ${{ inputs.mode }}
+        WANTED: ${{ inputs.sha }}
+        APPROVER: ${{ inputs.approver }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: bash "$GITHUB_ACTION_PATH/gate.sh"

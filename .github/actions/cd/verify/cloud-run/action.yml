@@ -1,0 +1,55 @@
+name: Verify Cloud Run revision
+description: >-
+  Watches a revision after it took the traffic. Rolls the traffic back to the previous revision when the smoke test
+  fails twice in a row or the 5xx rate crosses the limit, then fails.
+
+inputs:
+  service:
+    required: true
+  project:
+    required: true
+  region:
+    required: true
+  revision:
+    description: Revision that now serves the traffic
+    required: true
+  previous-revision:
+    description: Revision to go back to. Empty means nothing to roll back to (first deploy).
+    default: ""
+  path:
+    description: Smoke path, same as the deploy smoke test
+    default: /health
+  token:
+    description: Access token for IAP (see the smoke test)
+    required: true
+  minutes:
+    description: How long to watch
+    default: "10"
+  max-error-percent:
+    description: Roll back when 5xx responses reach this share of the revision's requests...
+    default: "5"
+  min-errors:
+    description: ...and at least this many, so one error on a quiet service does not roll back
+    default: "5"
+
+outputs:
+  rolled-back:
+    value: ${{ steps.verify.outputs.rolled-back }}
+
+runs:
+  using: composite
+  steps:
+    - id: verify
+      shell: bash
+      env:
+        SERVICE: ${{ inputs.service }}
+        PROJECT: ${{ inputs.project }}
+        REGION: ${{ inputs.region }}
+        REVISION: ${{ inputs.revision }}
+        PREVIOUS: ${{ inputs.previous-revision }}
+        SMOKE_PATH: ${{ inputs.path }}
+        TOKEN: ${{ inputs.token }}
+        MINUTES: ${{ inputs.minutes }}
+        MAX_ERROR_PERCENT: ${{ inputs.max-error-percent }}
+        MIN_ERRORS: ${{ inputs.min-errors }}
+      run: bash "$GITHUB_ACTION_PATH/verify.sh"

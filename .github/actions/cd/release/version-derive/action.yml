@@ -1,0 +1,31 @@
+name: Derive version
+description: Next vX.Y.Z (from v1.0.0) from the last tag and the semver labels of the pull requests merged since, or the version the commit already has.
+
+inputs:
+  token:
+    required: true
+  sha:
+    required: true
+
+outputs:
+  version:
+    value: ${{ steps.derive.outputs.version }}
+  previous:
+    value: ${{ steps.derive.outputs.previous }}
+  prs:
+    description: Pull requests in this version, separated by spaces
+    value: ${{ steps.derive.outputs.prs }}
+  existing:
+    description: true when the commit already had this version (a redeploy); no new tag
+    value: ${{ steps.derive.outputs.existing }}
+
+runs:
+  using: composite
+  steps:
+    - id: derive
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        REPO: ${{ github.repository }}
+        SHA: ${{ inputs.sha }}
+      run: bash "$GITHUB_ACTION_PATH/derive.sh"

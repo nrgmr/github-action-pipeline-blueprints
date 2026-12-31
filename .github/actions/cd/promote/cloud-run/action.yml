@@ -1,0 +1,33 @@
+name: Promote Cloud Run traffic
+description: Sends 100% of the traffic to one revision and optionally removes a tag.
+
+inputs:
+  service:
+    required: true
+  project:
+    required: true
+  region:
+    required: true
+  revision:
+    required: true
+  remove-tag:
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        SERVICE: ${{ inputs.service }}
+        PROJECT: ${{ inputs.project }}
+        REGION: ${{ inputs.region }}
+        REVISION: ${{ inputs.revision }}
+        REMOVE_TAG: ${{ inputs.remove-tag }}
+      run: |
+        set -euo pipefail
+        [[ "$REVISION" =~ ^[a-z0-9-]+$ ]] || { echo "::error::Invalid revision $REVISION"; exit 1; }
+        gcloud run services update-traffic "$SERVICE" --project="$PROJECT" --region="$REGION" --to-revisions="$REVISION=100" --quiet
+        if [ -n "$REMOVE_TAG" ]; then
+          gcloud run services update-traffic "$SERVICE" --project="$PROJECT" --region="$REGION" --remove-tags="$REMOVE_TAG" --quiet
+        fi
+        echo "$SERVICE: 100% on $REVISION" >> "$GITHUB_STEP_SUMMARY"

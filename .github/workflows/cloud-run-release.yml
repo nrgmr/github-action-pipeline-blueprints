@@ -1,0 +1,557 @@
+name: Cloud Run release (trunk-based)
+
+# Trunk-based release flow for one Cloud Run service (docs/tools.md, Cloud Run release). The blocks live in
+# .github/actions/{ci,cd,notify}/ and the per-environment deploy in cloud-run-stage.yml. A product repo calls this
+# workflow from a thin consumer with its triggers and values; nothing product-specific belongs here.
+#   pull request  -> preview revision pr-<n> in dev
+#   push to main  -> build once, scan, dev, staging, promotion gate, prod (watched, rolls back by itself), publish
+#   manual run    -> promote or rollback
+# $/ references resolve to this repository at the commit the caller pinned, so blocks and the stage always match
+# this file's version. nosemgrep on them: a tag cannot move them.
+
+on:
+  workflow_call:
+    inputs:
+      action:
+        description: promote or rollback (manual runs)
+        type: string
+        default: ""
+      sha:
+        description: Commit to promote. Empty takes the newest that passed staging.
+        type: string
+        default: ""
+      service:
+        description: Pattern with {0} for the environment
+        type: string
+        required: true
+      project:
+        type: string
+        required: true
+      image:
+        type: string
+        required: true
+      service-account:
+        type: string
+        required: true
+      workload-identity-provider:
+        type: string
+        required: true
+      region:
+        type: string
+        default: us-west1
+      gar-location:
+        type: string
+        default: us
+      dockerfile:
+        type: string
+        default: Dockerfile
+      base-registry:
+        type: string
+        default: ""
+      migration-job:
+        type: string
+        default: ""
+      smoke-path:
+        type: string
+        default: /health
+      promotion-mode:
+        description: auto or approval
+        type: string
+        default: approval
+      verify-minutes:
+        description: How long prod is watched after it takes the traffic; a failure rolls it back and puts prod on hold
+        type: number
+        default: 10
+      approver-teams:
+        type: string
+        default: ""
+      approver-users:
+        description: GitHub logins (space separated) who may promote and roll back, without a team
+        type: string
+        default: ""
+      board-project:
+        type: string
+        default: ""
+      board-repositories:
+        description: Repositories whose tickets the board app may update
+        type: string
+        default: ""
+      board-field:
+        type: string
+        default: Status
+      board-status-dev:
+        type: string
+        default: Deployed to DEV
+      board-status-staging:
+        type: string
+        default: Deployed to STAGING
+      board-status-prod:
+        type: string
+        default: Deployed to prod
+    secrets:
+      base-registry-username:
+        required: false
+      base-registry-password:
+        required: false
+      org-read-token:
+        required: false
+      board-app-id:
+        description: Client ID of the GitHub App that moves tickets
+        required: false
+      board-app-key:
+        required: false
+      teams-webhook:
+        required: false
+
+permissions: {}
+
+jobs:
+  # The ticket check (.github/actions/ci/checks/ticket) is off for now: a pull request does not need to close a
+  # ticket. Add the job back here to require it again.
+  preview-build:
+    name: Build the preview
+    if: >-
+      github.event_name == 'pull_request' && github.event.action != 'closed' && github.event.action != 'edited'
+      && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/ci/auth/wif-gcp # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+        with:
+          workload-identity-provider: ${{ inputs.workload-identity-provider }}
+          service-account: ${{ format(inputs.service-account, 'dev') }}
+      - id: build
+        uses: $/.github/actions/ci/package/docker-ar-gcp # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+        with:
+          image: ${{ format(inputs.image, 'dev') }}
+          tag: ${{ github.event.pull_request.head.sha }}
+          dockerfile: ${{ inputs.dockerfile }}
+          base-registry: ${{ inputs.base-registry }}
+          base-registry-username: ${{ secrets.base-registry-username }}
+          base-registry-password: ${{ secrets.base-registry-password }}
+
+  preview:
+    name: Preview
+    needs: preview-build
+    uses: $/.github/workflows/cloud-run-stage.yml
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      environment: dev
+      sha: ${{ github.event.pull_request.head.sha }}
+      digest: ${{ needs.preview-build.outputs.digest }}
+      service: ${{ format(inputs.service, 'dev') }}
+      project: ${{ format(inputs.project, 'dev') }}
+      region: ${{ inputs.region }}
+      source-image: ${{ format(inputs.image, 'dev') }}
+      target-image: ${{ format(inputs.image, 'dev') }}
+      workload-identity-provider: ${{ inputs.workload-identity-provider }}
+      service-account: ${{ format(inputs.service-account, 'dev') }}
+      migration-job: ${{ inputs.migration-job && format(inputs.migration-job, 'dev') || '' }}
+      smoke-path: ${{ inputs.smoke-path }}
+      candidate-tag: pr-${{ github.event.pull_request.number }}
+      move-traffic: false
+
+  preview-report:
+    name: Report the preview
+    needs: preview
+    if: always() && needs.preview.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      statuses: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/cd/preview/report # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+        with:
+          token: ${{ github.token }}
+          result: ${{ needs.preview.result }}
+          url: ${{ needs.preview.outputs.url }}
+          digest: ${{ needs.preview.outputs.digest }}
+      - id: app
+        if: inputs.board-project != ''
+        continue-on-error: true
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ secrets.board-app-id }}
+          private-key: ${{ secrets.board-app-key }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ inputs.board-repositories }}
+          permission-issues: write
+          permission-organization-projects: write
+      - uses: $/.github/actions/cd/release/tickets # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+        with:
+          token: ${{ github.token }}
+          board-token: ${{ steps.app.outputs.token }}
+          board-project: ${{ inputs.board-project }}
+          board-field: ${{ inputs.board-field }}
+          status: ${{ inputs.board-status-dev }}
+          prs: ${{ github.event.pull_request.number }}
+
+  preview-cleanup:
+    name: Remove the preview
+    if: github.event_name == 'pull_request' && github.event.action == 'closed'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/ci/auth/wif-gcp # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+        with:
+          workload-identity-provider: ${{ inputs.workload-identity-provider }}
+          service-account: ${{ format(inputs.service-account, 'dev') }}
+      - uses: $/.github/actions/cd/preview/cleanup # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+        with:
+          service: ${{ format(inputs.service, 'dev') }}
+          project: ${{ format(inputs.project, 'dev') }}
+          region: ${{ inputs.region }}
+          tag: pr-${{ github.event.pull_request.number }}
+
+  build:
+    name: Build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/ci/auth/wif-gcp # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+        with:
+          workload-identity-provider: ${{ inputs.workload-identity-provider }}
+          service-account: ${{ format(inputs.service-account, 'dev') }}
+      - id: build
+        uses: $/.github/actions/ci/package/docker-ar-gcp # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+        with:
+          image: ${{ format(inputs.image, 'dev') }}
+          tag: ${{ github.sha }}
+          dockerfile: ${{ inputs.dockerfile }}
+          base-registry: ${{ inputs.base-registry }}
+          base-registry-username: ${{ secrets.base-registry-username }}
+          base-registry-password: ${{ secrets.base-registry-password }}
+
+  scan:
+    name: Scan
+    needs: build
+    uses: $/.github/workflows/image-scan.yml
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      image-ref: ${{ format(inputs.image, 'dev') }}@${{ needs.build.outputs.digest }}
+      workload-identity-provider: ${{ inputs.workload-identity-provider }}
+      service-account: ${{ format(inputs.service-account, 'dev') }}
+      gar-location: ${{ inputs.gar-location }}
+      severity: CRITICAL
+      ignore-unfixed: false
+
+  dev:
+    name: Dev
+    needs: [build, scan]
+    uses: $/.github/workflows/cloud-run-stage.yml
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      environment: dev
+      sha: ${{ github.sha }}
+      digest: ${{ needs.build.outputs.digest }}
+      service: ${{ format(inputs.service, 'dev') }}
+      project: ${{ format(inputs.project, 'dev') }}
+      region: ${{ inputs.region }}
+      source-image: ${{ format(inputs.image, 'dev') }}
+      target-image: ${{ format(inputs.image, 'dev') }}
+      workload-identity-provider: ${{ inputs.workload-identity-provider }}
+      service-account: ${{ format(inputs.service-account, 'dev') }}
+      migration-job: ${{ inputs.migration-job && format(inputs.migration-job, 'dev') || '' }}
+      smoke-path: ${{ inputs.smoke-path }}
+
+  staging:
+    name: Staging
+    needs: [build, dev]
+    uses: $/.github/workflows/cloud-run-stage.yml
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      environment: staging
+      sha: ${{ github.sha }}
+      digest: ${{ needs.build.outputs.digest }}
+      service: ${{ format(inputs.service, 'staging') }}
+      project: ${{ format(inputs.project, 'staging') }}
+      region: ${{ inputs.region }}
+      source-image: ${{ format(inputs.image, 'dev') }}
+      target-image: ${{ format(inputs.image, 'staging') }}
+      workload-identity-provider: ${{ inputs.workload-identity-provider }}
+      service-account: ${{ format(inputs.service-account, 'staging') }}
+      migration-job: ${{ inputs.migration-job && format(inputs.migration-job, 'staging') || '' }}
+      smoke-path: ${{ inputs.smoke-path }}
+
+  staging-record:
+    name: Record staging
+    needs: [build, dev, staging]
+    if: always() && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+      statuses: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/cd/release/status # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+        with:
+          token: ${{ github.token }}
+          sha: ${{ github.sha }}
+          context: release/dev
+          state: ${{ needs.dev.result == 'success' && 'success' || 'failure' }}
+          description: ${{ needs.dev.result == 'success' && 'Deployed to dev' || format('Dev {0}', needs.dev.result) }}
+      - uses: $/.github/actions/cd/release/status # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+        with:
+          token: ${{ github.token }}
+          sha: ${{ github.sha }}
+          context: release/staging
+          state: ${{ needs.staging.result == 'success' && 'success' || 'failure' }}
+          description: ${{ needs.staging.result == 'success' && format('Passed staging {0}', needs.build.outputs.digest) || format('Staging {0}. Prod unchanged.', needs.staging.result) }}
+      - id: app
+        if: needs.staging.result == 'success' && inputs.board-project != ''
+        continue-on-error: true
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ secrets.board-app-id }}
+          private-key: ${{ secrets.board-app-key }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ inputs.board-repositories }}
+          permission-issues: write
+          permission-organization-projects: write
+      - if: needs.staging.result == 'success'
+        uses: $/.github/actions/cd/release/tickets # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+        with:
+          token: ${{ github.token }}
+          board-token: ${{ steps.app.outputs.token }}
+          board-project: ${{ inputs.board-project }}
+          board-field: ${{ inputs.board-field }}
+          status: ${{ inputs.board-status-staging }}
+
+  gate:
+    name: Promotion gate
+    # After staging-record: the gate reads the release/staging status that job writes.
+    needs: [staging, staging-record]
+    if: >-
+      always() && ((github.event_name == 'push' && needs.staging.result == 'success'
+      && needs.staging-record.result == 'success')
+      || (github.event_name == 'workflow_dispatch' && inputs.action == 'promote'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: read
+      statuses: write
+    outputs:
+      go: ${{ steps.gate.outputs.go }}
+      sha: ${{ steps.gate.outputs.sha }}
+      digest: ${{ steps.gate.outputs.digest }}
+      approver: ${{ steps.gate.outputs.approver }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: who
+        if: github.event_name == 'workflow_dispatch'
+        uses: $/.github/actions/ci/auth/github-team # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+        with:
+          teams: ${{ inputs.approver-teams }}
+          users: ${{ inputs.approver-users }}
+          org-read-token: ${{ secrets.org-read-token }}
+      - id: gate
+        uses: $/.github/actions/cd/release/gate # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+        with:
+          token: ${{ github.token }}
+          mode: ${{ inputs.promotion-mode }}
+          sha: ${{ github.event_name == 'push' && github.sha || inputs.sha }}
+          approver: ${{ steps.who.outputs.team && format('@{0} ({1})', github.triggering_actor, steps.who.outputs.team) || '' }}
+
+  prod:
+    name: Prod
+    needs: gate
+    # always(): on a manual promote the gate's own needs (build, staging) are skipped, and a skipped ancestor skips
+    # this job too unless the condition says otherwise. The gate's go output is the real condition.
+    if: always() && !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.go == 'true'
+    uses: $/.github/workflows/cloud-run-stage.yml
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      environment: prod
+      sha: ${{ needs.gate.outputs.sha }}
+      digest: ${{ needs.gate.outputs.digest }}
+      service: ${{ format(inputs.service, 'prod') }}
+      project: ${{ format(inputs.project, 'prod') }}
+      region: ${{ inputs.region }}
+      source-image: ${{ format(inputs.image, 'dev') }}
+      target-image: ${{ format(inputs.image, 'prod') }}
+      workload-identity-provider: ${{ inputs.workload-identity-provider }}
+      service-account: ${{ format(inputs.service-account, 'prod') }}
+      migration-job: ${{ inputs.migration-job && format(inputs.migration-job, 'prod') || '' }}
+      smoke-path: ${{ inputs.smoke-path }}
+      verify-minutes: ${{ inputs.verify-minutes }}
+
+  publish:
+    name: Publish
+    needs: [gate, prod]
+    if: always() && needs.gate.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+      statuses: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: needs.prod.result != 'success' && needs.prod.outputs.rolled-back != 'true'
+        uses: $/.github/actions/cd/release/status # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+        with:
+          token: ${{ github.token }}
+          sha: ${{ needs.gate.outputs.sha }}
+          context: release/prod
+          state: failure
+          description: Prod deploy ${{ needs.prod.result }}. Traffic did not move.
+      # Self-recovery: the verify step already moved the traffic back; hold prod until someone looks.
+      - if: needs.prod.outputs.rolled-back == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ needs.gate.outputs.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh label create prod-hold --repo "$REPO" --color B60205 --description "Promotion to prod is paused" --force >/dev/null
+          gh issue create --repo "$REPO" --label prod-hold --title "Prod hold: ${SHA:0:12} rolled back automatically" \
+            --body "$(printf '%s\n\n%s' "The revision of ${SHA:0:12} failed its watch after taking the traffic, and prod went back to the previous revision by itself. Run: $RUN_URL" \
+            "Promotion is paused while this issue is open. Fix or revert on main; when it passes staging, close this issue.")" >/dev/null
+          gh api --method POST "repos/$REPO/statuses/$SHA" -f state=error -f context=release/prod \
+            -f description="Rolled back automatically. Prod on the previous revision, on hold." -f target_url="$RUN_URL" >/dev/null
+      - if: needs.prod.result != 'success'
+        run: exit 1
+      - id: version
+        uses: $/.github/actions/cd/release/version-derive # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+        with:
+          token: ${{ github.token }}
+          sha: ${{ needs.gate.outputs.sha }}
+      - uses: $/.github/actions/cd/release/publish # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+        with:
+          token: ${{ github.token }}
+          sha: ${{ needs.gate.outputs.sha }}
+          version: ${{ steps.version.outputs.version }}
+          previous: ${{ steps.version.outputs.previous }}
+          prs: ${{ steps.version.outputs.prs }}
+          digest: ${{ needs.gate.outputs.digest }}
+          approver: ${{ needs.gate.outputs.approver }}
+          revision: ${{ needs.prod.outputs.revision }}
+          previous-revision: ${{ needs.prod.outputs.previous-revision }}
+          existing: ${{ steps.version.outputs.existing }}
+      - id: app
+        if: inputs.board-project != ''
+        continue-on-error: true
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ secrets.board-app-id }}
+          private-key: ${{ secrets.board-app-key }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ inputs.board-repositories }}
+          permission-issues: write
+          permission-organization-projects: write
+      # A redeploy keeps its version: the tickets already moved and got their comment.
+      - if: steps.version.outputs.existing != 'true'
+        uses: $/.github/actions/cd/release/tickets # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+        with:
+          token: ${{ github.token }}
+          board-token: ${{ steps.app.outputs.token }}
+          board-project: ${{ inputs.board-project }}
+          board-field: ${{ inputs.board-field }}
+          status: ${{ inputs.board-status-prod }}
+          comment: Shipped to prod in ${{ steps.version.outputs.version }}. ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ steps.version.outputs.version }}
+          prs: ${{ steps.version.outputs.prs }}
+
+  rollback:
+    name: Roll back prod
+    if: github.event_name == 'workflow_dispatch' && inputs.action == 'rollback'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: prod
+    permissions:
+      contents: read
+      id-token: write
+      issues: write
+      statuses: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/ci/auth/github-team # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+        with:
+          teams: ${{ inputs.approver-teams }}
+          users: ${{ inputs.approver-users }}
+          org-read-token: ${{ secrets.org-read-token }}
+      - uses: $/.github/actions/ci/auth/wif-gcp # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+        with:
+          workload-identity-provider: ${{ inputs.workload-identity-provider }}
+          service-account: ${{ format(inputs.service-account, 'prod') }}
+      - uses: $/.github/actions/cd/rollback/cloud-run # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+        with:
+          token: ${{ github.token }}
+          service: ${{ format(inputs.service, 'prod') }}
+          project: ${{ format(inputs.project, 'prod') }}
+          region: ${{ inputs.region }}
+
+  notify:
+    name: Notify failure
+    needs: [build, scan, dev, staging, gate, prod, publish, rollback]
+    if: >-
+      always() && github.event_name != 'pull_request'
+      && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: failed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: echo "names=$(jq -r 'to_entries | map(select(.value.result == "failure" or .value.result == "cancelled") | .key) | join(", ")' <<< "$RESULTS")" >> "$GITHUB_OUTPUT"
+      - uses: $/.github/actions/notify/failure # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+        with:
+          token: ${{ github.token }}
+          failed: ${{ steps.failed.outputs.names }}
+          webhook: ${{ secrets.teams-webhook }}

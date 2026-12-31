@@ -1,0 +1,30 @@
+name: Promote image digest
+description: Copies one exact digest to another registry and checks that the digest did not change.
+
+inputs:
+  source:
+    description: Repository that holds the digest, without tag
+    required: true
+  target:
+    description: Repository of this environment, without tag. Equal to source means no copy.
+    required: true
+  digest:
+    required: true
+  tag:
+    required: true
+
+outputs:
+  digest:
+    value: ${{ steps.copy.outputs.digest }}
+
+runs:
+  using: composite
+  steps:
+    - id: copy
+      shell: bash
+      env:
+        SOURCE: ${{ inputs.source }}
+        TARGET: ${{ inputs.target }}
+        DIGEST: ${{ inputs.digest }}
+        TAG: ${{ inputs.tag }}
+      run: bash "$GITHUB_ACTION_PATH/promote.sh"

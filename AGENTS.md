@@ -87,6 +87,10 @@ relative `uses: ./...` resolves against when a workflow is called from another
 repository, and a hardcoded ref would break the pinning convention. Pinned
 callers keep the old behavior because tags are immutable.
 
+**Self references (`$/`):** `uses: $/.github/actions/<path>` or `uses: $/.github/workflows/<file>` resolves to this repository at the commit the caller pinned, even when the workflow is called from another repository ([workflow syntax, `$/`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax)). The Cloud Run release workflows use it so their blocks and `cloud-run-stage.yml` always match the caller's tag, with no checkout of this repo. actionlint does not know the syntax yet, so `.github/actionlint.yaml` ignores those two messages in `cloud-run-*.yml` only.
+
+**Cloud Run release blocks (`.github/actions/{ci,cd,notify}/`):** composite actions with their script next to them, used only by `cloud-run-release.yml` and `cloud-run-stage.yml`; they are not a public contract. The rule: mechanism here, specifics in the product. A new capability is an opt-in input whose default leaves every other caller unchanged, and no product name, project ID or person is a default. Changing a script under `cd/release/` or `cd/rollback/` means changing `tests/actions/`: the version, publish, gate and rollback scripts run there against stub `gh` and `gcloud`. Rollback reads the last `<!-- revision -->` and `<!-- previous-revision -->` markers of the latest release, so publish must keep writing them.
+
 **Coverage in test workflows:** language test workflows produce a coverage
 report and then call `./.rp-ci-tooling/.github/actions/coverage-gate`. Do not
 add per-language threshold logic; extend `scripts/coverage_gate.py` instead.

@@ -1,0 +1,44 @@
+name: Deploy Cloud Run candidate
+description: Deploys an image as a revision with no traffic and a tag.
+
+inputs:
+  service:
+    required: true
+  project:
+    required: true
+  region:
+    required: true
+  image:
+    description: Image with digest
+    required: true
+  sha:
+    required: true
+  tag:
+    description: Traffic tag. Empty uses c-<first 12 of the SHA>.
+    default: ""
+
+outputs:
+  revision:
+    value: ${{ steps.deploy.outputs.revision }}
+  tag:
+    value: ${{ steps.deploy.outputs.tag }}
+  url:
+    value: ${{ steps.deploy.outputs.url }}
+  service-url:
+    value: ${{ steps.deploy.outputs.service_url }}
+  previous-revision:
+    value: ${{ steps.deploy.outputs.previous_revision }}
+
+runs:
+  using: composite
+  steps:
+    - id: deploy
+      shell: bash
+      env:
+        SERVICE: ${{ inputs.service }}
+        PROJECT: ${{ inputs.project }}
+        REGION: ${{ inputs.region }}
+        IMAGE: ${{ inputs.image }}
+        SHA: ${{ inputs.sha }}
+        TAG: ${{ inputs.tag }}
+      run: bash "$GITHUB_ACTION_PATH/deploy.sh"

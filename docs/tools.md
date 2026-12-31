@@ -13,6 +13,7 @@ uses: nrgmr/github-action-pipeline-blueprints/.github/workflows/<workflow>.yml@v
 - [approve-staging.yml](#approve-stagingyml)
 - [back-merge.yml](#back-mergeyml)
 - [Branch promotion model](#branch-promotion-model)
+- [cloud-run-release.yml](#cloud-run-releaseyml)
 - [Combined service workflow](#combined-service-workflow)
 - [Composite actions](#composite-actions)
 - [Coverage gate](#coverage-gate)
@@ -27,6 +28,118 @@ uses: nrgmr/github-action-pipeline-blueprints/.github/workflows/<workflow>.yml@v
 - [release-promotion.yml](#release-promotionyml)
 - [secret-scan.yml](#secret-scanyml)
 - [typescript-test.yml](#typescript-testyml)
+
+---
+
+## cloud-run-release.yml
+
+Trunk-based release flow for one Cloud Run service. `main` is the only long-lived branch:
+
+- every pull request gets its own revision in dev (tag `pr-<n>`, no traffic, its own URL), removed when the pull request closes;
+- a merge to `main` builds one image, scans it, and sends that digest to dev, then staging (with a smoke test), then prod;
+- prod gets a candidate revision with no traffic, a smoke test, then the traffic, then a watch (smoke test and 5xx rate) for `verify-minutes`. A failed watch moves the traffic back to the previous revision and opens a `prod-hold` issue;
+- each prod deploy is tagged `vX.Y.Z` (from `v1.0.0`; patch by default, `semver:minor` or `semver:major` on a merged pull request raises it) and recorded as a GitHub Release that rollback reads. Promoting a commit that already has a version keeps it and appends a redeploy record;
+- a manual run (`workflow_dispatch`) promotes (approval mode, or a retry) or rolls prod back one deploy.
+
+`cloud-run-stage.yml` is the per-environment deploy this workflow calls. It is not meant to be called directly.
+
+### Inputs
+
+| Input | Required | Default | Description |
+| --- | --- | --- | --- |
+| `action` | No | `""` | `promote` or `rollback`, from the caller's `workflow_dispatch` input |
+| `sha` | No | `""` | Commit to promote. Empty takes the newest commit that passed staging |
+| `service` | Yes | | Cloud Run service name with `{0}` for the environment, for example `my-app-{0}` |
+| `project` | Yes | | GCP project with `{0}` for the environment |
+| `image` | Yes | | Artifact Registry image path with `{0}` for the environment |
+| `service-account` | Yes | | Deploy identity with `{0}` for the environment |
+| `workload-identity-provider` | Yes | | Workload Identity provider resource name |
+| `region` | No | `us-west1` | Cloud Run region |
+| `gar-location` | No | `us` | Artifact Registry location |
+| `dockerfile` | No | `Dockerfile` | Path to the Dockerfile or Containerfile |
+| `base-registry` | No | `""` | Registry to log in to before the build, for a private base image |
+| `migration-job` | No | `""` | Cloud Run job pattern with `{0}`, run before the candidate. Empty: the app migrates on start |
+| `smoke-path` | No | `/health` | Path the smoke test calls; it must answer 2xx |
+| `promotion-mode` | No | `approval` | `auto`: a merge goes to prod by itself. `approval`: a person runs `promote` |
+| `verify-minutes` | No | `10` | How long prod is watched after it takes the traffic |
+| `approver-users` | No | `""` | GitHub logins (space separated) who may promote and roll back |
+| `approver-teams` | No | `""` | GitHub team slugs who may promote and roll back. Needs `org-read-token` |
+| `board-project` | No | `""` | Project number whose ticket status moves with the deploy. Empty skips the board |
+| `board-repositories` | No | `""` | Repositories whose tickets the board app may update |
+| `board-field`, `board-status-dev`, `board-status-staging`, `board-status-prod` | No | `Status`, `Deployed to DEV`, `Deployed to STAGING`, `Deployed to prod` | Board field and the status set at each stage |
+
+### Secrets
+
+| Secret | Required | Purpose |
+| --- | --- | --- |
+| `base-registry-username`, `base-registry-password` | No | Login for `base-registry` |
+| `org-read-token` | No | Reads team membership for `approver-teams` |
+| `board-app-id`, `board-app-key` | No | GitHub App that moves tickets on the board |
+| `teams-webhook` | No | Teams workflow webhook for a failed release. Unset skips it |
+
+### Setup before the first merge
+
+- GitHub environments `dev`, `staging` and `prod`. `staging` and `prod` allow deployments only from `main`.
+- Deploy identities per environment. dev may be impersonated by any workflow of the repository (previews deploy there). staging and prod only by a job in the GitHub environment of the same name: bind `principal://iam.googleapis.com/<pool>/subject/repo:<owner>/<repo>:environment:<env>`, or `repo:<owner>@<owner_id>/<repo>@<repo_id>:environment:<env>` when the repository uses GitHub's immutable subject (`gh api repos/<owner>/<repo>/actions/oidc/customization/sub`). Prod also needs `roles/monitoring.viewer` for the watch.
+- A ruleset on `main` that requires the checks `Pipeline / Preview / Deploy to dev` and your tests, one approval, and squash merge.
+- Migrations only add schema (tables, nullable columns), so the previous revision keeps working and rollback stays safe.
+
+### Usage
+
+The caller holds the triggers and the values of its service, nothing else:
+
+```yaml
+name: Release
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, closed]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      action:
+        description: promote sends the newest commit that passed staging to prod; rollback moves prod back one deploy
+        required: true
+        type: choice
+        options: [promote, rollback]
+      sha:
+        description: "promote only: commit to promote (empty: the newest that passed staging)"
+        required: false
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('release-pr-{0}', github.event.pull_request.number) || format('release-{0}', github.event_name) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  pipeline:
+    name: Pipeline
+    uses: nrgmr/github-action-pipeline-blueprints/.github/workflows/cloud-run-release.yml@v1.2.0
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+      statuses: write
+      id-token: write
+    with:
+      action: ${{ inputs.action }}
+      sha: ${{ inputs.sha }}
+      service: my-app-{0}
+      project: nrg-apps-myapp-{0}
+      image: us-docker.pkg.dev/nrg-apps-myapp-{0}/nrg-myapp-docker-{0}/my-app
+      service-account: nrg-myapp-ci-{0}-gha@nrg-apps-myapp-{0}.iam.gserviceaccount.com
+      workload-identity-provider: projects/123456789/locations/global/workloadIdentityPools/gha-pool/providers/my-provider
+      promotion-mode: ${{ vars.PROMOTION_MODE || 'approval' }}
+      approver-users: ${{ vars.RELEASE_APPROVER_USERS }}
+    secrets:
+      teams-webhook: ${{ secrets.TEAMS_WEBHOOK_URL }}
+```
+
+Leave `edited` out of the `pull_request` types: an edit to the title or body starts a run where every job is skipped, and that run then leaves the required preview check waiting.
 
 ---
 
